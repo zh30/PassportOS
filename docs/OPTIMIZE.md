@@ -51,6 +51,33 @@ UI、ADC、麦克风在同一个循环里。SPI 填充几十毫秒时，按键�
 - [ ] **P3.2 拔电待机改为真浅睡。** 拔电且 `is_standby()` 时，背光已经是 0，固件再按 200 ms RTC 截止调用 `sleep_light`。充电（这条 USB 线上 `status` 带 `chg`）不进这段。`sleep light` 同一条调用停满截止时间：醒来后下一条命令是 `[sleep] held 2000ms`，同一会话仍是启动器。背光关掉时 `status` 约 50 ms 有应答；睡眠期间口是静的。醒来后 `probe` 仍是 `es8311@0x18=ok cw2017@0x63=ok`，背光能改。若浅睡被拒绝（返回短于 20 ms）就改等这一拍，避免空转比醒着更耗电。电流还没量。CW2017 没有电流寄存器；`probe` 在背光 100、背光 0、浅睡 2 秒之后分别是 `v=4099mV temp=88 id=0xff4`、`v=4100mV temp=88 id=0xff4`、`v=4100mV temp=88 id=0xff3`，电压和 ID 脚看不出负载。macOS 只给出 500 mA 的分配值。整机 `SystemCurrentIn` 停在 1534，背光关掉和浅睡期间都不变，不是板子的电流。插着线时 `chg` 会跳过待机睡眠。加入成功后设置 `[wifi] ps min`，并调用 `esp_wifi_internal_set_mac_sleep`，串口是 `[wifi] mac sleep`，让调制解调器睡眠时关掉 MAC 和基带。这次开机直接加入 `VCG`，`[clock] sntp 04:00`，与当时 UTC 一致。随后 `sleep light` 仍是 `[sleep] held 2000ms`，醒来 `radio=wifi`。握手报 `AuthenticationExpired` 时固件再试一次。
 - [x] **P3.3 连上 Wi-Fi 后对时。** 没有电池 RTC。保存的网（这次是 `VCG`）能自动加入，但时钟只来自 `time HH:MM` 和 KV。加一次 SNTP，成功后走现有 `write_tod`（与 `ClockSet` 同一条 KV 路径）。验收：开机自动加入后状态栏分钟与网络时间一致；对时失败保持上次 KV 时间，UI 任务不 `await` 无线。真机加入 `VCG` 后状态栏与当时 UTC 一致（先是 `03:08`，后来 `03:48`）。握手报 `AuthenticationExpired` 时固件再试一次。对时失败保持上次 KV 时间。对时在 `wifi_worker` 里做。
 
+## RSI 轮（真机量测驱动）
+
+方法：每轮 `scripts/rsi_iter.sh <label>` 构建、烧录、跑固定脚本（启动器导航、Flap/Brick/Stack/Boo/Tune、回桌面、空闲），`scripts/rsi_summary.py` 对比 `[perf]` 行。变慢就回退。
+
+| 指标（µs） | 起点 | 最终 |
+|---|---|---|
+| 整屏 240×320 填充 | 25 530 | 15 940（线速 15 360） |
+| 216×88 卡片填充 | 6 317 | 3 995 |
+| 100 个 8×8 小块 | 6 430 | 4 190 |
+| 10 行 34 字 1× 文字 | 8 900 | 5 330 |
+| 5 行 19 字 2× 文字 | 8 650 | 5 555 |
+| 启动器岛切换一次 paint | 18 356 | 14 135 |
+| 进 Flap 整屏 | 28 873 | 约 19 000 |
+| Brick live 帧 | 约 1 300 | 约 750 |
+| Tune 空闲 live 帧 | 546 | 173 |
+
+落地并保留：
+
+- 像素走 SPI DMA（`DMA_CH1`），命令留在 FIFO（`min_async_transfer_size(64)`）。整屏 25.5 → 17.1 ms。
+- `begin_pixels` 一次 CS 包住 CASET/RASET/RAMWR；`fill_rect` 只盖本窗口要发的像素（小块以前每次重写 1 KB）。
+- 字形按 const 泛型倍率栅格化成大端 `u16`，2× 行直接复制上一行。
+- 闪存 DIO 80 MHz。小 paint 的大头是 XIP 取指，不是 SPI：Tune 空闲 live 帧 335 → 173 µs。QIO 仍不能用。重启 3 次、KV 写入重启后保留、Wi-Fi 起扫，都正常。
+- `st7789` 热路径 `#[esp_hal::ram]`，约再快 5–8%。
+- 填充块 1 KB → 4 KB，整屏 16.9 → 15.9 ms。
+
+没做：启动器岛切换只重画变化的两张卡（约再省 5 ms/次），因为本文件和 AGENTS 规定岛切换走 `desktop` 三张全画。
+
 ## 这一轮先不做
 
 - 浅色主题整屏。花屏是面板限制。

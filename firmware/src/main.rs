@@ -237,6 +237,51 @@ impl DelayNs for NsDelay {
 }
 
 /// ESP32-C3 USB_SERIAL_JTAG_FRAM_NUM_REG (SOF index). Changes ~1 ms with a host.
+/// RSI timing counters. `perf` prints then resets them. All in µs.
+#[derive(Default)]
+struct Perf {
+    loops: u32,
+    work_sum: u64,
+    work_max: u32,
+    period_max: u32,
+    over_10ms: u32,
+    paints: u32,
+    paint_sum: u64,
+    paint_max: u32,
+    frames: u32,
+    frame_gap_max: u32,
+    live: u32,
+    live_sum: u64,
+    live_max: u32,
+}
+
+impl Perf {
+    fn line(&self, ms: u64) -> heapless::String<192> {
+        let mut s = heapless::String::new();
+        let lp = self.loops.max(1) as u64;
+        let pp = self.paints.max(1) as u64;
+        let _ = write!(
+            s,
+            "[perf] ms={ms} loops={} work_avg={} work_max={} period_max={} over10={} paints={} paint_avg={} paint_max={} paint_tot={} frames={} frame_gap_max={} live={} live_avg={} live_max={}",
+            self.loops,
+            self.work_sum / lp,
+            self.work_max,
+            self.period_max,
+            self.over_10ms,
+            self.paints,
+            self.paint_sum / pp,
+            self.paint_max,
+            self.paint_sum,
+            self.frames,
+            self.frame_gap_max,
+            self.live,
+            self.live_sum / u64::from(self.live.max(1)),
+            self.live_max,
+        );
+        s
+    }
+}
+
 fn usb_sof_frame() -> u16 {
     const FRAM_NUM: usize = 0x6004_3024;
     unsafe { (core::ptr::read_volatile(FRAM_NUM as *const u32) & 0x7FF) as u16 }
@@ -278,11 +323,15 @@ async fn main(spawner: Spawner) {
         SpiConfig::default()
             .with_clock_source(SpiClockSource::Pll80m)
             .with_frequency(Rate::from_mhz(80))
-            .with_mode(Mode::_0),
+            .with_mode(Mode::_0)
+            // Commands / CASET / RASET stay on the FIFO; pixel runs go out by
+            // DMA straight from the static fill/span buffers (no copy buffer).
+            .with_min_async_transfer_size(64),
     )
     .expect("spi")
     .with_sck(peripherals.GPIO8)
-    .with_mosi(peripherals.GPIO9);
+    .with_mosi(peripherals.GPIO9)
+    .with_dma(peripherals.DMA_CH1);
     let dc = Output::new(peripherals.GPIO20, Level::Low, OutputConfig::default());
     let cs = Output::new(peripherals.GPIO1, Level::High, OutputConfig::default());
     let mut lcd = St7789::new(spi, dc, cs);
@@ -493,6 +542,11 @@ async fn main(spawner: Spawner) {
     // USB JTAG TX only drains while a host app holds the port open — a
     // standalone board freezes the whole UI loop on a blocking `write_all`.
     // Bound every console echo; a real reader drains 64 B in microseconds.
+    let mut perf = Perf::default();
+    let mut perf_at = esp_hal::time::Instant::now();
+    let mut loop_prev = esp_hal::time::Instant::now();
+    let mut frame_prev = esp_hal::time::Instant::now();
+
     macro_rules! usb_echo {
         ($bytes:expr) => {
             let _ =
@@ -508,6 +562,59 @@ async fn main(spawner: Spawner) {
                 SideEffect::SetBrightness(n) => {
                     let _ = bl.set_duty(n);
                     println!("[boot] display backlight {n}");
+                }
+                SideEffect::Perf => {
+                    let l = perf.line(perf_at.elapsed().as_millis());
+                    println!(
+                        "{l} win={} pixb={}",
+                        crate::st7789::WINDOWS.load(Ordering::Relaxed),
+                        crate::st7789::PIX_BYTES.load(Ordering::Relaxed)
+                    );
+                    crate::st7789::WINDOWS.store(0, Ordering::Relaxed);
+                    crate::st7789::PIX_BYTES.store(0, Ordering::Relaxed);
+                    perf = Perf::default();
+                    perf_at = esp_hal::time::Instant::now();
+                }
+                SideEffect::PerfLcd => {
+                    let mut l = heapless::String::<192>::new();
+                    let t = esp_hal::time::Instant::now();
+                    let _ = lcd.fill_rect(0, 0, 240, 320, 0x0000);
+                    let full = t.elapsed().as_micros();
+                    let t = esp_hal::time::Instant::now();
+                    let _ = lcd.fill_rect(12, 40, 216, 88, 0x0000);
+                    let card = t.elapsed().as_micros();
+                    let t = esp_hal::time::Instant::now();
+                    for i in 0..100u16 {
+                        let _ = lcd.fill_rect(i * 2, 100, 8, 8, 0xFFFF);
+                    }
+                    let small = t.elapsed().as_micros();
+                    let t = esp_hal::time::Instant::now();
+                    for row in 0..10u16 {
+                        let _ = lcd.draw_text(0, 40 + row * 8, "The quick brown fox jumps over the", 0xFFFF, 0);
+                    }
+                    let text = t.elapsed().as_micros();
+                    let t = esp_hal::time::Instant::now();
+                    for row in 0..5u16 {
+                        let _ = lcd.draw_text_2x(0, 160 + row * 16, "Quick brown fox jum", 0xFFFF, 0);
+                    }
+                    let text2 = t.elapsed().as_micros();
+                    let t = esp_hal::time::Instant::now();
+                    for _ in 0..100 {
+                        let _ = lcd.bench_caset();
+                    }
+                    let cmd = t.elapsed().as_micros();
+                    let t = esp_hal::time::Instant::now();
+                    for _ in 0..100 {
+                        let _ = lcd.bench_raw4();
+                    }
+                    let raw = t.elapsed().as_micros();
+                    let _ = write!(
+                        l,
+                        "[perf] lcd full={full} card={card} small100={small} text10x34={text} text2x5x19={text2} cmd100={cmd} raw100={raw}"
+                    );
+                    println!("{l}");
+                    frame = None;
+                    shell.dirty = true;
                 }
                 SideEffect::Probe => {
                     let p = codec::i2c_scan_line(&mut i2c);
@@ -1008,6 +1115,15 @@ async fn main(spawner: Spawner) {
 
     loop {
         let start = Instant::now();
+        let t_loop = esp_hal::time::Instant::now();
+        {
+            let period = (t_loop - loop_prev).as_micros() as u32;
+            loop_prev = t_loop;
+            perf.period_max = perf.period_max.max(period);
+            if period > 10_000 {
+                perf.over_10ms += 1;
+            }
+        }
         let elapsed = clock_anchor.elapsed().as_secs();
         if elapsed > clock_applied {
             let step = (elapsed - clock_applied) as u32;
@@ -1088,6 +1204,10 @@ async fn main(spawner: Spawner) {
 
         if frame_due {
             last_frame = start;
+            let gap = (t_loop - frame_prev).as_micros() as u32;
+            frame_prev = t_loop;
+            perf.frames += 1;
+            perf.frame_gap_max = perf.frame_gap_max.max(gap);
             ticks = ticks.wrapping_add(1);
             let sof = usb_sof_frame();
             let charging =
@@ -1407,9 +1527,20 @@ async fn main(spawner: Spawner) {
             // status-bar / no-op paint used to call mark_painted anyway —
             // Boo then dropped scared ghosts from prev_mobs while their
             // pixels stayed on the glass (stuck mid-path).
-            match paint(&mut lcd, &shell, &apps, &mut frame) {
+            let t_paint = esp_hal::time::Instant::now();
+            let painted = paint(&mut lcd, &shell, &apps, &mut frame);
+            let dp = t_paint.elapsed().as_micros() as u32;
+            perf.paints += 1;
+            perf.paint_sum += u64::from(dp);
+            perf.paint_max = perf.paint_max.max(dp);
+            match painted {
                 Err(_) => println!("[boot] display paint failed"),
                 Ok(plan) => {
+                    if plan.game_live && !plan.game && !plan.wipe_content {
+                        perf.live += 1;
+                        perf.live_sum += u64::from(dp);
+                        perf.live_max = perf.live_max.max(dp);
+                    }
                     let game = plan.painted_game();
                     if game && mark_flap {
                         apps.flap.mark_painted();
@@ -1534,6 +1665,12 @@ async fn main(spawner: Spawner) {
             idle_slept = false;
         }
 
+        if !shell.is_standby() {
+            let w = t_loop.elapsed().as_micros() as u32;
+            perf.loops += 1;
+            perf.work_sum += u64::from(w);
+            perf.work_max = perf.work_max.max(w);
+        }
         let used = start.elapsed().as_millis();
         let remain = u64::from(INPUT_TICK_MS).saturating_sub(used);
         match select(

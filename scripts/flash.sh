@@ -7,4 +7,6 @@ if [ ! -f "$BIN" ]; then
   echo "build first: cargo build -p passport-os --release --target riscv32imc-unknown-none-elf" >&2
   exit 1
 fi
-exec espflash flash --flash-size 8mb --partition-table "$ROOT/partitions.csv" --monitor "$BIN"
+# DIO only (QIO boot-loops). 80 MHz DIO measured stable; XIP fetch is the
+# CPU bottleneck, so 40 MHz costs ~35% on live paints.
+exec espflash flash --flash-size 8mb --flash-mode dio --flash-freq 80mhz --partition-table "$ROOT/partitions.csv" --monitor "$BIN"

@@ -29,6 +29,10 @@ pub enum Command {
     SleepLight,
     SleepDeep,
     Probe,
+    /// Print and reset firmware loop / paint timing counters.
+    Perf,
+    /// Time raw panel fills / text, then repaint the screen.
+    PerfLcd,
     AudioBeep,
     AudioRec,
     AudioStop,
@@ -89,6 +93,10 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::BadArg),
         },
         "probe" => Ok(Command::Probe),
+        "perf" => match parts.next() {
+            Some("lcd") => Ok(Command::PerfLcd),
+            _ => Ok(Command::Perf),
+        },
         "nfc" | "ntag" => Ok(Command::Nfc),
         "filter" => {
             let p = parts.next().unwrap_or("");
