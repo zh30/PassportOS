@@ -1,5 +1,5 @@
 [target.riscv32imc-unknown-none-elf]
-runner = "espflash flash --monitor --flash-size 8mb --flash-mode dio --flash-freq 40mhz"
+runner = "espflash flash --monitor --flash-size 8mb --flash-mode dio --flash-freq 80mhz"
 rustflags = [
     "-C", "link-arg=-Tlinkall.x",
 ]

@@ -16,6 +16,7 @@ pub fn set_audio_service(service: Option<fn()>) {
     AUDIO_SERVICE.store(service.map(|f| f as usize).unwrap_or(0), Ordering::Relaxed);
 }
 
+#[esp_hal::ram]
 fn service_audio() {
     let ptr = AUDIO_SERVICE.load(Ordering::Relaxed);
     if ptr != 0 {
@@ -24,16 +25,30 @@ fn service_audio() {
     }
 }
 
-/// 512 RGB565 pixels. Static so the 72 KB radio heap stays untouched.
+/// 2048 RGB565 pixels (4 KB, one DMA run). Static so the 72 KB radio heap stays untouched.
 /// The UI task is the only painter.
-struct FillBuf(core::cell::UnsafeCell<[u8; 1024]>);
+/// Stored as big-endian `u16` words so the bytes are already panel order.
+const FILL_PX: usize = 2048;
+#[repr(align(4))]
+struct FillBuf(core::cell::UnsafeCell<[u16; FILL_PX]>);
 unsafe impl Sync for FillBuf {}
-static FILL_BUF: FillBuf = FillBuf(core::cell::UnsafeCell::new([0; 1024]));
+static FILL_BUF: FillBuf = FillBuf(core::cell::UnsafeCell::new([0; FILL_PX]));
 
-/// One text run: up to a full 240 px row at 2× (20 cells × 12 × 16 × 2).
-struct SpanBuf(core::cell::UnsafeCell<[u8; 20 * 12 * 16 * 2]>);
+/// One text run: up to a full 240 px row at 2× (20 cells × 12 × 16).
+const SPAN_PX: usize = 20 * 12 * 16;
+#[repr(align(4))]
+struct SpanBuf(core::cell::UnsafeCell<[u16; SPAN_PX]>);
 unsafe impl Sync for SpanBuf {}
-static SPAN_BUF: SpanBuf = SpanBuf(core::cell::UnsafeCell::new([0; 20 * 12 * 16 * 2]));
+static SPAN_BUF: SpanBuf = SpanBuf(core::cell::UnsafeCell::new([0; SPAN_PX]));
+
+fn as_bytes(px: &[u16]) -> &[u8] {
+    // SAFETY: u16 has no padding; length doubles, alignment drops to 1.
+    unsafe { core::slice::from_raw_parts(px.as_ptr().cast::<u8>(), px.len() * 2) }
+}
+
+/// RSI counters: pixel windows opened and pixel bytes sent.
+pub static WINDOWS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static PIX_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 pub const WIDTH: u16 = 240;
 pub const HEIGHT: u16 = 320;
@@ -94,6 +109,7 @@ where
         Ok(())
     }
 
+    #[esp_hal::ram]
     fn select(&mut self, on: bool) {
         if on {
             let _ = self.cs.set_low();
@@ -102,6 +118,7 @@ where
         }
     }
 
+    #[esp_hal::ram]
     fn command(&mut self, cmd: u8, data: &[u8]) -> Result<(), E> {
         self.select(true);
         let _ = self.dc.set_low();
@@ -116,28 +133,55 @@ where
     }
 
     /// CASET/RASET then RAMWR with CS held for the following pixel bytes.
+    /// One CS assertion for all three: each `SpiBus::write` already returns
+    /// after the bytes are on the wire, so DC can flip between them.
+    #[esp_hal::ram]
     fn begin_pixels(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<(), E> {
-        self.command(
-            0x2A,
-            &[(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8],
-        )?;
-        self.command(
-            0x2B,
-            &[(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8],
-        )?;
+        // rv32imc: no CAS. Only the UI task paints, so load+store is fine.
+        WINDOWS.store(WINDOWS.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+        PIX_BYTES.store(
+            PIX_BYTES
+                .load(Ordering::Relaxed)
+                .wrapping_add(u32::from(x1 - x0 + 1) * u32::from(y1 - y0 + 1) * 2),
+            Ordering::Relaxed,
+        );
         self.select(true);
+        let _ = self.dc.set_low();
+        self.spi.write(&[0x2A])?;
+        let _ = self.dc.set_high();
+        self.spi
+            .write(&[(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8])?;
+        let _ = self.dc.set_low();
+        self.spi.write(&[0x2B])?;
+        let _ = self.dc.set_high();
+        self.spi
+            .write(&[(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8])?;
         let _ = self.dc.set_low();
         self.spi.write(&[0x2C])?;
         let _ = self.dc.set_high();
         Ok(())
     }
 
+    /// RSI micro-bench: one CASET command + 4 data bytes (overwritten by the
+    /// next window, so harmless).
+    pub fn bench_caset(&mut self) -> Result<(), E> {
+        self.command(0x2A, &[0, 0, 0, 239])
+    }
+
+    /// RSI micro-bench: a bare 4-byte pixel-mode SPI write, no DC/CS work.
+    pub fn bench_raw4(&mut self) -> Result<(), E> {
+        let b = [0u8; 4];
+        self.spi.write(&b)
+    }
+
+    #[esp_hal::ram]
     fn end_pixels(&mut self) -> Result<(), E> {
         self.spi.flush()?;
         self.select(false);
         Ok(())
     }
 
+    #[esp_hal::ram]
     pub fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) -> Result<(), E> {
         if w == 0 || h == 0 || x >= WIDTH || y >= HEIGHT {
             return Ok(());
@@ -148,18 +192,16 @@ where
             return Ok(());
         }
         self.begin_pixels(x, y, x1, y1)?;
-        let hi = (color >> 8) as u8;
-        let lo = color as u8;
         let buf = unsafe { &mut *FILL_BUF.0.get() };
-        for chunk in buf.chunks_exact_mut(2) {
-            chunk[0] = hi;
-            chunk[1] = lo;
-        }
         let total = (x1 - x + 1) as u32 * (y1 - y + 1) as u32;
+        // Only stamp the pixels this window sends (an 8×8 sprite used to
+        // rewrite all 512).
+        let need = core::cmp::min(total, FILL_PX as u32) as usize;
+        buf[..need].fill(color.to_be());
         let mut left = total;
         while left > 0 {
-            let n = core::cmp::min(left, 512) as usize;
-            self.spi.write(&buf[..n * 2])?;
+            let n = core::cmp::min(left, FILL_PX as u32) as usize;
+            self.spi.write(as_bytes(&buf[..n]))?;
             left -= n as u32;
             // Between chunks, while CS stays in data mode. Keeps I2S clocks
             // alive across a playfield fill.
@@ -182,6 +224,7 @@ where
 
     /// One SPI window per run of whole glyphs. A clipped cell is skipped so
     /// RAMWR length always matches the window (a short write 花屏s this panel).
+    #[esp_hal::ram]
     fn draw_text_scaled(
         &mut self,
         mut x: u16,
@@ -203,10 +246,8 @@ where
                 break;
             }
             let room = ((WIDTH - x) / cell_w) as usize;
-            let pix = (cell_w as usize)
-                .saturating_mul(cell_h as usize)
-                .saturating_mul(2);
-            let buf_cap = if pix == 0 { 0 } else { (20 * 12 * 16 * 2) / pix };
+            let pix = (cell_w as usize).saturating_mul(cell_h as usize);
+            let buf_cap = if pix == 0 { 0 } else { SPAN_PX / pix };
             let n = room.min(buf_cap).min(bytes.len() - i);
             if n == 0 {
                 break;
@@ -218,6 +259,7 @@ where
         Ok(())
     }
 
+    #[esp_hal::ram]
     fn blit_span(
         &mut self,
         x: u16,
@@ -235,31 +277,58 @@ where
             return Ok(());
         }
         let pixels = unsafe { &mut *SPAN_BUF.0.get() };
-        let mut i = 0;
-        for row in 0..FONT_H {
-            for _dup_row in 0..scale {
-                for &c in chars {
-                    let g = glyph(c);
-                    for col in 0..FONT_W {
-                        let on = col < 5 && (g[col as usize] & (1 << row)) != 0;
-                        let color = if on { fg } else { bg };
-                        let hi = (color >> 8) as u8;
-                        let lo = color as u8;
-                        for _dup_col in 0..scale {
-                            pixels[i] = hi;
-                            pixels[i + 1] = lo;
-                            i += 2;
-                        }
-                    }
-                }
-            }
-        }
+        let n = render_span(pixels, chars, fg.to_be(), bg.to_be(), scale as usize);
         let x1 = x + w - 1;
         let y1 = y + h - 1;
         self.begin_pixels(x, y, x1, y1)?;
-        self.spi.write(&pixels[..i])?;
+        self.spi.write(as_bytes(&pixels[..n]))?;
         self.end_pixels()?;
         service_audio();
         Ok(())
     }
+}
+
+/// Rasterise `chars` into panel-order words, row-major over the whole run.
+/// Same pixel order as the old per-glyph loop; a 2× row is a copy of the
+/// row above it. Returns the number of pixels written.
+#[esp_hal::ram]
+fn render_span(px: &mut [u16], chars: &[u8], fg: u16, bg: u16, scale: usize) -> usize {
+    match scale {
+        1 => render_span_n::<1>(px, chars, fg, bg),
+        2 => render_span_n::<2>(px, chars, fg, bg),
+        _ => 0,
+    }
+}
+
+#[esp_hal::ram]
+fn render_span_n<const S: usize>(px: &mut [u16], chars: &[u8], fg: u16, bg: u16) -> usize {
+    const CW: usize = FONT_W as usize;
+    let row_px = chars.len() * CW * S;
+    let total = row_px * FONT_H as usize * S;
+    if total > px.len() {
+        return 0;
+    }
+    let px = &mut px[..total];
+    for row in 0..FONT_H as usize {
+        let mask = 1u8 << row;
+        let start = row * S * row_px;
+        let line = &mut px[start..start + row_px];
+        for (cell, &c) in line.chunks_exact_mut(CW * S).zip(chars) {
+            let g = glyph(c);
+            let (ink, pad) = cell.split_at_mut(5 * S);
+            for (dst, &bits) in ink.chunks_exact_mut(S).zip(&g) {
+                let v = if bits & mask != 0 { fg } else { bg };
+                for d in dst {
+                    *d = v;
+                }
+            }
+            for d in pad {
+                *d = bg;
+            }
+        }
+        for k in 1..S {
+            px.copy_within(start..start + row_px, start + k * row_px);
+        }
+    }
+    total
 }

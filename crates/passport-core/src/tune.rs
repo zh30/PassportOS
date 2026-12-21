@@ -260,24 +260,30 @@ impl TuneWorld {
         if self.prev_hz == self.hz && (self.hz > 0) == (self.prev_hz > 0) {
             return ops;
         }
-        if self.prev_hz > 0 {
-            let ox = needle_x(self.prev_cents);
-            push_fill(&mut ops, ox, BAR_Y - 8, NEEDLE_W, NEEDLE_H, COL_BG);
-            push_fill(&mut ops, ox, BAR_Y, NEEDLE_W, BAR_H, COL_TRACK);
+        // A stationary needle is already on the glass. Erasing it and
+        // painting it back is three SPI windows of the same pixels.
+        let old = (self.prev_hz > 0).then(|| needle_x(self.prev_cents));
+        let new = (self.hz > 0).then(|| needle_x(self.cents()));
+        let rgb = needle_rgb(self.cents());
+        match (old, new) {
+            (Some(ox), Some(nx)) if ox == nx && needle_rgb(self.prev_cents) == rgb => {}
+            (Some(_), Some(nx)) if old == new => {
+                push_fill(&mut ops, nx, BAR_Y - 8, NEEDLE_W, NEEDLE_H, rgb);
+            }
+            (Some(ox), Some(nx)) => {
+                push_fill(&mut ops, ox, BAR_Y - 8, NEEDLE_W, NEEDLE_H, COL_BG);
+                push_fill(&mut ops, ox, BAR_Y, NEEDLE_W, BAR_H, COL_TRACK);
+                push_fill(&mut ops, nx, BAR_Y - 8, NEEDLE_W, NEEDLE_H, rgb);
+            }
+            (Some(ox), None) => {
+                push_fill(&mut ops, ox, BAR_Y - 8, NEEDLE_W, NEEDLE_H, COL_BG);
+                push_fill(&mut ops, ox, BAR_Y, NEEDLE_W, BAR_H, COL_TRACK);
+            }
+            (None, Some(nx)) => {
+                push_fill(&mut ops, nx, BAR_Y - 8, NEEDLE_W, NEEDLE_H, rgb);
+            }
+            (None, None) => {}
         }
-        if self.hz > 0 {
-            let nx = needle_x(self.cents());
-            let rgb = if self.in_tune() {
-                COL_OK
-            } else if self.cents() > 0 {
-                COL_SHARP
-            } else {
-                COL_FLAT
-            };
-            push_fill(&mut ops, nx, BAR_Y - 8, NEEDLE_W, NEEDLE_H, rgb);
-        }
-        // Readout plate (not the whole playfield). Text is drawn on top.
-        push_fill(&mut ops, 40, 208, 160, 12, COL_BG);
         ops
     }
 
@@ -346,6 +352,16 @@ impl TuneWorld {
             blit_rect(draw, vp, op.rect, op.rgb565);
         }
         if self.hz != self.prev_hz {
+            // Glyph cells already carry their own background. Clear only the
+            // previous line when the new one does not cover it — a 160×12
+            // plate rewrote the whole row, including pixels text paints again.
+            let old = readout_text(self.prev_hz, self.prev_cents);
+            let new = readout_text(self.hz, self.cents());
+            let old_r = glyph_box(vp, old.as_str());
+            let new_r = glyph_box(vp, new.as_str());
+            if !covers(new_r, old_r) {
+                draw.fill(old_r, COL_BG);
+            }
             self.paint_readout(draw, vp, pal);
         }
     }
@@ -367,13 +383,6 @@ impl TuneWorld {
             return;
         }
         let nx = needle_x(self.cents());
-        let rgb = if self.in_tune() {
-            COL_OK
-        } else if self.cents() > 0 {
-            COL_SHARP
-        } else {
-            COL_FLAT
-        };
         blit_rect(
             draw,
             vp,
@@ -383,28 +392,68 @@ impl TuneWorld {
                 w: NEEDLE_W as u16,
                 h: NEEDLE_H as u16,
             },
-            rgb,
+            needle_rgb(self.cents()),
         );
     }
 
     fn paint_readout(&self, draw: &mut dyn crate::api::Draw, vp: Rect, pal: Palette) {
-        let y = vp.y.saturating_add(208);
-        if self.hz == 0 {
-            center(draw, vp, y, "play a string", pal.secondary, COL_BG, false);
-            return;
-        }
-        let mut line = heapless::String::<24>::new();
-        let c = self.cents();
-        if self.in_tune() {
-            let _ = write!(line, "{} Hz  in tune", self.hz);
-        } else if c > 0 {
-            let _ = write!(line, "{} Hz  {}c sharp", self.hz, c);
+        let line = readout_text(self.hz, self.cents());
+        let y = vp.y.saturating_add(READOUT_Y);
+        let fg = if self.hz == 0 {
+            pal.secondary
+        } else if self.in_tune() {
+            COL_OK
         } else {
-            let _ = write!(line, "{} Hz  {}c flat", self.hz, c.unsigned_abs());
-        }
-        let fg = if self.in_tune() { COL_OK } else { pal.label };
+            pal.label
+        };
         center(draw, vp, y, line.as_str(), fg, COL_BG, false);
     }
+}
+
+const READOUT_Y: u16 = 208;
+const GLYPH_H: u16 = 8;
+
+fn needle_rgb(cents: i16) -> u16 {
+    if cents.unsigned_abs() <= IN_TUNE_CENTS as u16 {
+        COL_OK
+    } else if cents > 0 {
+        COL_SHARP
+    } else {
+        COL_FLAT
+    }
+}
+
+fn readout_text(hz: u16, cents: i16) -> heapless::String<24> {
+    let mut line = heapless::String::new();
+    if hz == 0 {
+        let _ = line.push_str("play a string");
+    } else if cents.unsigned_abs() <= IN_TUNE_CENTS as u16 {
+        let _ = write!(line, "{hz} Hz  in tune");
+    } else if cents > 0 {
+        let _ = write!(line, "{hz} Hz  {cents}c sharp");
+    } else {
+        let _ = write!(line, "{hz} Hz  {}c flat", cents.unsigned_abs());
+    }
+    line
+}
+
+/// Centered 6×8 glyph run at the readout row. Matches [`center`] for 1× text.
+fn glyph_box(vp: Rect, text: &str) -> Rect {
+    let w = (text.len() as u16).saturating_mul(FONT_W);
+    Rect {
+        x: vp.x.saturating_add(vp.w.saturating_sub(w) / 2),
+        y: vp.y.saturating_add(READOUT_Y),
+        w,
+        h: GLYPH_H,
+    }
+}
+
+fn covers(outer: Rect, inner: Rect) -> bool {
+    inner.w == 0
+        || (outer.x <= inner.x
+            && outer.y <= inner.y
+            && outer.x.saturating_add(outer.w) >= inner.x.saturating_add(inner.w)
+            && outer.y.saturating_add(outer.h) >= inner.y.saturating_add(inner.h))
 }
 
 fn needle_x(cents: i16) -> i16 {

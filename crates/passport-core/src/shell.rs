@@ -56,6 +56,9 @@ pub enum SideEffect {
     /// ES8311 DAC mute flag; unmute restores `StatusBar::volume`.
     AudioMute(bool),
     Probe,
+    /// Firmware prints and resets its timing counters.
+    Perf,
+    PerfLcd,
     SetBrightness(u8),
     ClockSet,
 }
@@ -711,6 +714,15 @@ impl Shell {
             Command::Probe => {
                 out.side = SideEffect::Probe;
                 let _ = out.reply.push_str("probe");
+            }
+            Command::Perf => {
+                out.side = SideEffect::Perf;
+                let _ = out.reply.push_str("perf");
+            }
+            Command::PerfLcd => {
+                out.side = SideEffect::PerfLcd;
+                self.request_full();
+                let _ = out.reply.push_str("perf lcd");
             }
             Command::AudioBeep => {
                 let _ = self.exclusive.acquire(crate::radio::Resource::Audio);
